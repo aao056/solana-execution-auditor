@@ -53,7 +53,30 @@ CG_MODE = {PRO[0]: "Coingecko Pro API", DEMO[0]: "Coingecko Demo API", PUBLIC[0]
 
 SOL = "So11111111111111111111111111111111111111112"
 STABLES = {"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": "USDC", "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": "USDT"}
-DUST_USD = 0.05                      # balance changes smaller than this (in USD) are ignored when finding swap legs
+DUST_USD = 0.05
+# programs that are plumbing, not the swap venue/router
+PLUMBING = {"ComputeBudget111111111111111111111111111111", "11111111111111111111111111111111",
+            "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+            "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL", "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+            "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"}
+KNOWN_PROGRAMS = {
+    "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4": "Jupiter v6", "JUP4Fb2cqiRUcaTHdrPC8h2gNsA2ETXiPDD33WcGuJB": "Jupiter v4",
+    "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8": "Raydium AMM v4", "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK": "Raydium CLMM",
+    "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C": "Raydium CPMM", "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj": "Raydium LaunchLab",
+    "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc": "Orca Whirlpool", "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo": "Meteora DLMM",
+    "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB": "Meteora pools", "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG": "Meteora DAMM v2",
+    "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN": "Meteora DBC", "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P": "pump.fun",
+    "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA": "PumpSwap", "6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma": "OKX DEX router",
+    "proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u": "proVF4 router",
+}
+
+def route_of(tx: dict) -> str:
+    """Name of the first top-level program that is not plumbing: the router or venue the wallet called."""
+    for ix in tx["transaction"]["message"].get("instructions") or []:
+        pid = ix.get("programId") or ""
+        if pid and pid not in PLUMBING:
+            return KNOWN_PROGRAMS.get(pid, pid[:6] + "…")
+    return "unknown"                      # balance changes smaller than this (in USD) are ignored when finding swap legs
 SESSION = requests.Session()
 _lock = threading.Lock(); _last = [0.0]
 
@@ -98,6 +121,7 @@ class Swap:
     out_mint: str
     out_amount: float
     fee_sol: float
+    route: str = ""                      # first non-plumbing program called (router / venue)
     in_symbol: str = ""
     out_symbol: str = ""
     in_usd: float | None = None          # market value of what the wallet gave, at that minute
@@ -143,7 +167,8 @@ def parse_swap(tx: dict, wallet: str) -> Swap | None:
         legs.pop(SOL); neg = [(m, d) for m, d in legs.items() if d < 0]; pos = [(m, d) for m, d in legs.items() if d > 0]
     if len(neg) != 1 or len(pos) != 1: return None
     return Swap(signature=tx["transaction"]["signatures"][0], time=int(tx.get("blockTime") or 0),
-                in_mint=neg[0][0], in_amount=-neg[0][1], out_mint=pos[0][0], out_amount=pos[0][1], fee_sol=fee)
+                in_mint=neg[0][0], in_amount=-neg[0][1], out_mint=pos[0][0], out_amount=pos[0][1], fee_sol=fee,
+                route=route_of(tx))
 
 LAST_SCAN = {"transactions": 0, "unreadable": 0, "swaps": 0}
 

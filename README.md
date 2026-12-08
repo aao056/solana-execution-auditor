@@ -16,7 +16,9 @@ costs inside the band are labelled *not significant* rather than over-claimed.
 ## What you get
 - Total volume, total hidden cost (USD and bp of volume), and how much of it is **above noise**.
 - Cost per swap over time, drawn against its noise band.
-- Cost by pair: which tokens, pools and routes cost you the most.
+- Cost by pair, and **cost by router / program** (the first non-plumbing program each swap called: Jupiter, OKX,
+  PumpSwap, a trading bot's router, …), so you can see which bot or route is expensive.
+- A plain-language summary: total cost, how much of it is above noise, worst pair, worst swap, best and worst route.
 - The 10 most expensive swaps, with Solscan links.
 - CSV export of every swap.
 

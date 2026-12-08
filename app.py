@@ -13,7 +13,7 @@ with st.sidebar:
     st.header("Wallet")
     wallet = st.text_input("Solana wallet address", placeholder="e.g. 7xKX…")
     limit = st.slider("Transactions to scan (most recent)", 10, 300, 60, step=10)
-    run = st.button("Audit wallet", type="primary", use_container_width=True)
+    run = st.button("Audit wallet", type="primary", width="stretch")
     st.divider()
     st.markdown(f"**Data source:** {auditor.CG_MODE}  \n"
                 f"**Solana RPC:** `{auditor.RPC_URL.split('?')[0]}`")
@@ -60,6 +60,39 @@ priced["tx"] = "https://solscan.io/tx/" + priced["signature"]
 tot_in, tot_cost = priced["in_usd"].sum(), priced["cost_usd"].sum()
 sig = priced[priced["significant"]]
 
+# ---- plain-language summary
+by_pair = priced.groupby("pair").agg(cost=("cost_usd", "sum"), vol=("in_usd", "sum"), n=("cost_usd", "size"))
+worst_pair = by_pair.sort_values("cost", ascending=False).iloc[0]
+worst_swap = priced.sort_values("cost_usd", ascending=False).iloc[0]
+sig_cost = priced[priced["significant"] & (priced["cost_usd"] > 0)]
+span_days = max((priced["time"].max() - priced["time"].min()) / 86400, 1 / 24)
+lines = [f"In your last **{len(priced)} swaps** (${tot_in:,.0f} traded over {span_days:.1f} days), execution cost you "
+         f"**${tot_cost:,.2f}**, or **{1e4 * tot_cost / tot_in:.1f} bp** of what you traded."]
+if len(sig_cost):
+    lines.append(f"**{len(sig_cost)} swaps** were clearly worse than the market (beyond their noise band), costing "
+                 f"**${sig_cost['cost_usd'].sum():,.2f}** together.")
+else:
+    lines.append("No swap was clearly worse than the market: every cost is within the minute's price noise.")
+if worst_pair["cost"] > 0:
+    lines.append(f"Your most expensive pair was **{worst_pair.name}**: ${worst_pair['cost']:,.2f} over {int(worst_pair['n'])} swaps "
+                 f"({1e4 * worst_pair['cost'] / worst_pair['vol']:.0f} bp).")
+if worst_swap["cost_usd"] > 0:
+    lines.append(f"Worst single swap: **{worst_swap['pair']}** on {worst_swap['when']:%b %d %H:%M} UTC, "
+                 f"${worst_swap['cost_usd']:,.2f} ({worst_swap['cost_bp']:.0f} bp, noise ±{worst_swap['noise_bp']:.0f} bp).")
+rts = priced.groupby("route").agg(cost=("cost_usd", "sum"), vol=("in_usd", "sum"), n=("cost_usd", "size"))
+rts = rts[rts["n"] >= 3]
+if len(rts) >= 1:
+    r_bp = (1e4 * rts["cost"] / rts["vol"]).sort_values()
+    if len(r_bp) >= 2 and r_bp.iloc[-1] - r_bp.iloc[0] > 20:
+        lines.append(f"Routing matters: swaps through **{r_bp.index[-1]}** cost **{r_bp.iloc[-1]:.0f} bp**, "
+                     f"through **{r_bp.index[0]}** only **{r_bp.iloc[0]:.0f} bp**.")
+    elif r_bp.iloc[-1] > 50:
+        lines.append(f"Most of your swaps go through **{r_bp.index[-1]}**, which costs you **{r_bp.iloc[-1]:.0f} bp** per trade.")
+per_year = tot_cost / span_days * 365
+if tot_cost > 0 and span_days >= 1:
+    lines.append(f"At this pace that is about **${per_year:,.0f} a year** lost to execution.")
+st.info("  \n".join(lines))
+
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Swaps priced", f"{len(priced)} of {len(df)}")
 c2.metric("Volume", f"${tot_in:,.0f}")
@@ -83,18 +116,24 @@ with right:
     by = priced.groupby("pair").agg(swaps=("cost_usd", "size"), volume_usd=("in_usd", "sum"), cost_usd=("cost_usd", "sum"))
     by["cost_bp"] = 1e4 * by["cost_usd"] / by["volume_usd"]
     st.dataframe(by.sort_values("cost_usd", ascending=False).style.format(
-        {"volume_usd": "${:,.0f}", "cost_usd": "${:,.2f}", "cost_bp": "{:+.1f}"}), use_container_width=True)
+        {"volume_usd": "${:,.0f}", "cost_usd": "${:,.2f}", "cost_bp": "{:+.1f}"}), width="stretch")
+
+st.markdown("**By router / program**: the same trade can cost very different amounts depending on the bot or router you use.")
+rt = priced.groupby("route").agg(swaps=("cost_usd", "size"), volume_usd=("in_usd", "sum"), cost_usd=("cost_usd", "sum"))
+rt["cost_bp"] = 1e4 * rt["cost_usd"] / rt["volume_usd"]
+st.dataframe(rt.sort_values("cost_bp", ascending=False).style.format(
+    {"volume_usd": "${:,.0f}", "cost_usd": "${:,.2f}", "cost_bp": "{:+.1f}"}), width="stretch")
 
 st.markdown("**Most expensive swaps**")
-cols = ["when", "pair", "in_amount", "out_amount", "in_usd", "out_usd", "cost_usd", "cost_bp", "noise_bp", "significant", "tx"]
+cols = ["when", "pair", "route", "in_amount", "out_amount", "in_usd", "out_usd", "cost_usd", "cost_bp", "noise_bp", "significant", "tx"]
 worst = priced.sort_values("cost_usd", ascending=False)[cols].head(10)
-st.dataframe(worst, use_container_width=True, hide_index=True,
+st.dataframe(worst, width="stretch", hide_index=True,
              column_config={"tx": st.column_config.LinkColumn("tx", display_text="Solscan"),
                             "in_usd": st.column_config.NumberColumn(format="$%.2f"), "out_usd": st.column_config.NumberColumn(format="$%.2f"),
                             "cost_usd": st.column_config.NumberColumn(format="$%.2f"), "cost_bp": st.column_config.NumberColumn(format="%+.1f"),
                             "noise_bp": st.column_config.NumberColumn("± noise bp", format="%.1f")})
 with st.expander("All swaps"):
-    st.dataframe(priced[cols + ["price_note"]].sort_values("when", ascending=False), use_container_width=True, hide_index=True,
+    st.dataframe(priced[cols + ["price_note"]].sort_values("when", ascending=False), width="stretch", hide_index=True,
                  column_config={"tx": st.column_config.LinkColumn("tx", display_text="Solscan")})
 st.download_button("Download CSV", priced.drop(columns=["when"]).to_csv(index=False), "execution_audit.csv", "text/csv")
 st.caption("Price data by [Coingecko](https://www.coingecko.com/en/api). Onchain data from Solana mainnet.")
