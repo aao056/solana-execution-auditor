@@ -137,9 +137,9 @@ if cmp_rows:
             rt_df["who"] = ["you" if r.startswith("▶") else "other traders" for r in rt_df["route"]]
             st.altair_chart(alt.Chart(rt_df).mark_bar().encode(
                 x=alt.X("median cost (bp):Q", title="cost per swap (bp)"),
-                y=alt.Y("route:N", sort="x", title=None),
+                y=alt.Y("route:N", sort="x", title=None, axis=alt.Axis(labelLimit=320, labelOverlap=False, labelFontSize=13)),
                 color=alt.Color("who:N", scale=alt.Scale(domain=["you", "other traders"], range=["#e4572e", "#4c78a8"]), legend=None),
-                tooltip=["route", "trades", alt.Tooltip("median cost (bp):Q", format=".0f")]).properties(height=40 + 30 * len(rt_df)),
+                tooltip=["route", "trades", alt.Tooltip("median cost (bp):Q", format=".0f")]).properties(height=50 + 44 * len(rt_df)),
                 width="stretch")
 
 left, right = st.columns([3, 2])
