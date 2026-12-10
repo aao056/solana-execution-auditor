@@ -130,6 +130,8 @@ class Swap:
     cost_bp: float | None = None
     noise_bp: float | None = None        # +/- band from the two minutes' candle ranges: costs inside it are not significant
     price_note: str = ""
+    wallet: str = ""                     # trader (set for market-benchmark swaps)
+    ref_usd: float | None = None         # trade size Coingecko reported (market-benchmark swaps), used as a cross-check
 
 def signatures(wallet: str, limit: int = 100, before: str | None = None) -> list[dict]:
     out, cur = [], before
@@ -264,6 +266,113 @@ def price_swaps(swaps: list[Swap], progress=None) -> list[Swap]:
         s.noise_bp = 1e4 * math.hypot(bi, bo)
     return swaps
 
+# ---------------------------------------------------------------- market benchmark (other traders of the same token)
+def pool_trades(pool: str, min_usd: float = 5) -> list[dict]:
+    """Recent trades of a pool from Coingecko (tx hash, trader, size), newest first."""
+    d = _cg(f"/networks/solana/pools/{pool}/trades", {"trade_volume_in_usd_greater_than": min_usd})
+    return [t["attributes"] for t in (d or {}).get("data") or []]
+
+def market_benchmark(mint: str, exclude_wallet: str = "", size_usd: float | None = None, max_trades: int = 80,
+                     n_pools: int = 3, per_wallet: int = 3, pairs: set | None = None, progress=None) -> list[Swap]:
+    """Audit recent swaps of `mint` made by OTHER wallets, with exactly the same method as the audited wallet:
+    Coingecko pool trades give the transactions and traders, Solana gives each trader's balance changes, Coingecko
+    minute candles value both legs. Trades are limited to a similar size (0.25x to 4x `size_usd`) and to `per_wallet`
+    trades per trader, so a few very active bots don't dominate. Returns priced Swaps with `wallet` set."""
+    from concurrent.futures import ThreadPoolExecutor
+    d = _cg(f"/networks/solana/tokens/{mint}/pools", {"page": 1})
+    pools = sorted((d or {}).get("data") or [], key=lambda p: -float(((p["attributes"].get("volume_usd") or {}).get("h24")) or 0))
+    cands, seen = [], set()
+    for p in pools[:n_pools]:
+        for t in pool_trades(p["attributes"]["address"]):
+            v = float(t.get("volume_in_usd") or 0)
+            if t.get("is_anomalous") or t.get("tx_from_address") == exclude_wallet or t["tx_hash"] in seen: continue
+            if size_usd and not (size_usd / 4 <= v <= size_usd * 4): continue
+            seen.add(t["tx_hash"]); cands.append(t)
+    cands.sort(key=lambda t: t["block_timestamp"], reverse=True)
+    count: dict[str, int] = {}; pick = []
+    for t in cands:
+        w = t["tx_from_address"]
+        if count.get(w, 0) >= per_wallet: continue
+        count[w] = count.get(w, 0) + 1; pick.append(t)
+        if len(pick) >= max_trades: break
+    def one(t):
+        try:
+            tx = rpc("getTransaction", [t["tx_hash"], {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}])
+            s = parse_swap(tx, t["tx_from_address"])
+            if s: s.wallet, s.ref_usd = t["tx_from_address"], float(t.get("volume_in_usd") or 0)
+            return s
+        except Exception:
+            return None
+    public = "api.mainnet-beta.solana.com" in RPC_URL
+    with ThreadPoolExecutor(int(os.environ.get("RPC_THREADS", "3" if public else "8"))) as ex:
+        swaps = [s for s in ex.map(one, pick) if s and mint in (s.in_mint, s.out_mint)
+                 and (not pairs or frozenset((s.in_mint, s.out_mint)) in pairs)]   # same pair as the audited wallet
+    out = []
+    for s in price_swaps(swaps, progress):   # keep a swap only if the size we read onchain matches Coingecko's trade
+        if (s.cost_bp is not None and s.ref_usd and 0.67 <= s.in_usd / s.ref_usd <= 1.5
+                and 0.67 <= s.out_usd / s.ref_usd <= 1.5): out.append(s)   # both legs, or the trader isn't the owner
+    return out
+
+MIN_ROUTE_TRADES = 4     # a router needs this many benchmark swaps before we compare with it
+MIN_GAP_BP = 5           # smaller gaps than this are within normal variation: no advice
+
+def _median(xs):
+    xs = sorted(xs); n = len(xs)
+    return None if not n else (xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2)
+
+def compare_to_market(rows: list[dict], wallet: str, top_tokens: int = 3, max_trades: int = 60, progress=None) -> list[dict]:
+    """For the wallet's most-traded tokens: how its execution cost compares with other traders of the same token at a
+    similar size, which router was cheapest for them, and what the wallet would have saved at that router's cost."""
+    priced = [r for r in rows if r.get("cost_bp") is not None]
+    vol: dict[str, float] = {}
+    for r in priced:
+        pair = {r["in_mint"], r["out_mint"]}
+        for m in pair:                 # the token that isn't SOL or a stablecoin; SOL itself when traded against a stablecoin
+            if m not in STABLES and (m != SOL or pair - {SOL} <= set(STABLES)): vol[m] = vol.get(m, 0.0) + r["in_usd"]
+    out = []
+    for mint, _ in sorted(vol.items(), key=lambda kv: -kv[1])[:top_tokens]:
+        mine = [r for r in priced if mint in (r["in_mint"], r["out_mint"])]
+        size = _median([r["in_usd"] for r in mine])
+        bench = market_benchmark(mint, wallet, size, max_trades, progress=progress,
+                                 pairs={frozenset((r["in_mint"], r["out_mint"])) for r in mine})
+        if len(bench) < 5: continue
+        my_vol = sum(r["in_usd"] for r in mine)
+        my_bp = 1e4 * sum(r["cost_usd"] for r in mine) / my_vol
+        mkt = [s.cost_bp for s in bench]
+        routes: dict[str, list[float]] = {}
+        for s in bench: routes.setdefault(s.route, []).append(s.cost_bp)
+        route_rows = sorted(({"route": k, "trades": len(v), "median_bp": _median(v)} for k, v in routes.items() if len(v) >= MIN_ROUTE_TRADES),
+                            key=lambda x: x["median_bp"])
+        best = route_rows[0] if route_rows else None
+        save = my_vol * (my_bp - best["median_bp"]) / 1e4 if best and my_bp > best["median_bp"] else 0.0
+        out.append({"mint": mint, "symbol": symbol(mint), "my_swaps": len(mine), "my_volume_usd": my_vol, "my_bp": my_bp,
+                    "my_routes": sorted({r["route"] for r in mine}), "typical_size_usd": size,
+                    "market_trades": len(bench), "market_wallets": len({s.wallet for s in bench}),
+                    "market_median_bp": _median(mkt),
+                    "worse_than_pct": 100.0 * sum(1 for x in mkt if x < my_bp) / len(mkt),
+                    "routes": route_rows, "best_route": best["route"] if best else None,
+                    "best_route_bp": best["median_bp"] if best else None, "savings_usd": save,
+                    "verdict": _verdict(my_bp, _median(mkt), best, sorted({r["route"] for r in mine}), save, route_rows,
+                                        my_vol * max(0.0, my_bp - _median(mkt)) / 1e4)})
+    return out
+
+def _verdict(my_bp, mkt_bp, best, my_routes, save_best, route_rows, save_mkt) -> str:
+    """One plain-language sentence: what to change, and what it is worth."""
+    if my_bp <= mkt_bp:
+        return f"Your execution is better than the typical trader of this token ({my_bp:.0f} bp vs {mkt_bp:.0f} bp). Nothing to fix."
+    if my_bp - mkt_bp < MIN_GAP_BP:
+        return f"In line with the market: you paid {my_bp:.0f} bp, the typical trader {mkt_bp:.0f} bp. Nothing worth changing."
+    if best and best["route"] not in my_routes:
+        same = [r for r in route_rows if r["route"] in my_routes and my_bp - r["median_bp"] >= MIN_GAP_BP]
+        tail = (f" Even on {same[0]['route']} others paid only {same[0]['median_bp']:.0f} bp, so check your slippage "
+                "setting and MEV protection too." if same else "")
+        return (f"Switch router: other traders going through {best['route']} paid {best['median_bp']:.0f} bp, you paid {my_bp:.0f} bp. "
+                f"On your volume that is ${save_best:,.2f} saved.{tail}")
+    if best:
+        return (f"Same venue, worse price: others using {best['route']} paid {best['median_bp']:.0f} bp, you paid {my_bp:.0f} bp. "
+                f"The venue is fine; check your slippage setting and MEV protection. Worth ${save_best:,.2f} on your volume.")
+    return f"You paid {my_bp:.0f} bp, the typical trader {mkt_bp:.0f} bp: ${save_mkt:,.2f} more than the market median."
+
 def audit(wallet: str, limit: int = 100, progress=None) -> list[dict]:
     swaps = wallet_swaps(wallet, limit, progress)
     return [asdict(s) for s in price_swaps(swaps, progress)]
@@ -272,6 +381,7 @@ if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="Audit the execution cost of a Solana wallet's swaps")
     ap.add_argument("wallet"); ap.add_argument("--limit", type=int, default=50)
+    ap.add_argument("--compare", action="store_true", help="benchmark against other traders of the same tokens")
     a = ap.parse_args()
     rows = audit(a.wallet, a.limit, lambda n, t: print(f"  {n + 1}/{t}", end="\r", flush=True))
     print()
@@ -284,3 +394,10 @@ if __name__ == "__main__":
         tot_in = sum(r["in_usd"] for r in priced); tot = sum(r["cost_usd"] for r in priced)
         print(f"\n{LAST_SCAN['transactions']} transactions read ({LAST_SCAN['unreadable']} unreadable after retries)")
         print(f"{len(rows)} swaps, {len(priced)} priced: total traded ${tot_in:,.2f}, hidden cost ${tot:,.2f} ({1e4 * tot / tot_in:+.0f} bp)")
+        if a.compare:
+            print("\nCompared with other traders of the same tokens (similar size):")
+            for c in compare_to_market(rows, a.wallet):
+                print(f"  {c['symbol']}: you {c['my_bp']:+.0f} bp over {c['my_swaps']} swaps, market median {c['market_median_bp']:+.0f} bp "
+                      f"({c['market_trades']} trades, {c['market_wallets']} wallets); you paid more than {c['worse_than_pct']:.0f}% of them")
+                for r in c["routes"]: print(f"     {r['route']:<16} {r['trades']:>3} trades  median {r['median_bp']:+.0f} bp")
+                print("     -> " + c["verdict"])

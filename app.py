@@ -1,5 +1,6 @@
 """Streamlit UI for the Solana Execution Auditor. Run: streamlit run app.py"""
 import time
+import altair as alt
 import pandas as pd
 import streamlit as st
 import auditor
@@ -13,6 +14,8 @@ with st.sidebar:
     st.header("Wallet")
     wallet = st.text_input("Solana wallet address", placeholder="e.g. 7xKX…")
     limit = st.slider("Transactions to scan (most recent)", 10, 300, 60, step=10)
+    compare = st.checkbox("Compare with other traders of the same tokens", value=True,
+                          help="Audits recent swaps of the same tokens by other wallets, at a similar size, with the same method.")
     run = st.button("Audit wallet", type="primary", width="stretch")
     st.divider()
     st.markdown(f"**Data source:** {auditor.CG_MODE}  \n"
@@ -27,8 +30,16 @@ if run and wallet.strip():
         rows = auditor.audit(wallet.strip(), limit, prog)
     except Exception as e:
         bar.empty(); st.error(f"Could not audit this wallet: {e}"); st.stop()
+    cmp_rows = []
+    if compare:
+        bar.progress(0.0, text="Auditing other traders of the same tokens…")
+        try:
+            cmp_rows = auditor.compare_to_market(rows, wallet.strip(), progress=prog)
+        except Exception as e:
+            st.warning(f"Market comparison skipped: {e}")
     bar.empty()
     st.session_state["rows"], st.session_state["wallet"], st.session_state["secs"] = rows, wallet.strip(), time.time() - t0
+    st.session_state["cmp"] = cmp_rows
 
 rows = st.session_state.get("rows")
 if not rows:
@@ -104,6 +115,32 @@ if scan.get("unreadable"):
                "(rate limit). The totals below cover the rest; set a faster SOLANA_RPC_URL and run again for a complete audit.")
 st.caption(f"Network fees on these swaps: {priced['fee_sol'].sum():.5f} SOL (not included in the hidden cost). "
            f"Scanned in {st.session_state['secs']:.0f} s.")
+
+cmp_rows = st.session_state.get("cmp") or []
+if cmp_rows:
+    st.subheader("You vs the market")
+    st.caption("Recent swaps of the same tokens by other wallets, at a similar size (¼× to 4× yours), audited the same way. "
+               "Up to 3 trades per wallet, so a few busy bots can't dominate.")
+    for c in cmp_rows:
+        st.markdown(f"**{c['symbol']}**: {c['my_swaps']} of your swaps, ${c['my_volume_usd']:,.0f} traded, typical size ${c['typical_size_usd']:,.0f}")
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Your cost", f"{c['my_bp']:.0f} bp")
+        k2.metric("Market median", f"{c['market_median_bp']:.0f} bp")
+        k3.metric("Traders who paid less", f"{c['worse_than_pct']:.0f}%")
+        k4.metric("Possible saving", f"${c['savings_usd']:,.2f}")
+        st.caption(f"Market: {c['market_trades']} swaps by {c['market_wallets']} other wallets. "
+                   + (f"Cheapest route for them: {c['best_route']} ({c['best_route_bp']:.0f} bp)." if c["best_route"] else ""))
+        (st.success if c["my_bp"] <= c["market_median_bp"] else st.warning)(c["verdict"])
+        if c["routes"]:
+            rt_df = pd.DataFrame(c["routes"]).rename(columns={"median_bp": "median cost (bp)"})
+            rt_df.loc[len(rt_df)] = {"route": "▶ you (" + ", ".join(c["my_routes"]) + ")", "trades": c["my_swaps"], "median cost (bp)": c["my_bp"]}
+            rt_df["who"] = ["you" if r.startswith("▶") else "other traders" for r in rt_df["route"]]
+            st.altair_chart(alt.Chart(rt_df).mark_bar().encode(
+                x=alt.X("median cost (bp):Q", title="cost per swap (bp)"),
+                y=alt.Y("route:N", sort="x", title=None),
+                color=alt.Color("who:N", scale=alt.Scale(domain=["you", "other traders"], range=["#e4572e", "#4c78a8"]), legend=None),
+                tooltip=["route", "trades", alt.Tooltip("median cost (bp):Q", format=".0f")]).properties(height=40 + 30 * len(rt_df)),
+                width="stretch")
 
 left, right = st.columns([3, 2])
 with left:

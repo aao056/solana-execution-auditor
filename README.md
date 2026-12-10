@@ -14,6 +14,11 @@ costs inside the band are labelled *not significant* rather than over-claimed.
 > Long Tail hackathon, **Trading & Financial Markets** track. Built from 1 Dec 2026.
 
 ## What you get
+- **You vs the market.** For your most-traded tokens, the auditor audits recent swaps of the same token by *other*
+  wallets, at a similar size, with exactly the same method. You see your cost next to the market median, the share of
+  traders who paid less, which router was cheapest for them, and one plain sentence on what to change:
+  *"Switch router: others through PumpSwap paid 48 bp, you paid 88 bp: $10.44 saved on your volume"*, or
+  *"Same venue, worse price: check your slippage setting and MEV protection"*.
 - Total volume, total hidden cost (USD and bp of volume), and how much of it is **above noise**.
 - Cost per swap over time, drawn against its noise band.
 - Cost by pair, and **cost by router / program** (the first non-plumbing program each swap called: Jupiter, OKX,
@@ -28,6 +33,8 @@ costs inside the band are labelled *not significant* rather than over-claimed.
   for that token; the swap minute's typical price `(high + low + close) / 3` values each leg, and the candle range
   sets the ± noise band.
 - `GET /onchain/networks/solana/tokens/{address}`: token symbols.
+- `GET /onchain/networks/solana/pools/{pool}/trades`: recent trades of the token's top pools, with transaction hash
+  and trader. These are the market benchmark: each trade's transaction is read from Solana and audited the same way.
 - SOL is priced from the deepest SOL/USDC pool (Orca whirlpool `Czfq3x…44zE`, configurable). USDC and USDT are $1.
 
 With `COINGECKO_API_KEY` set, the app uses the Coingecko Pro API. Without a key it falls back to Coingecko's public
@@ -52,7 +59,7 @@ streamlit run app.py
 ```
 Open http://localhost:8501, paste a wallet, and press **Audit wallet**.
 
-Command-line version: `python auditor.py <WALLET> --limit 50`
+Command-line version: `python auditor.py <WALLET> --limit 50 --compare`
 
 ## Method and limits (read before trusting a number)
 - **Minute resolution.** Prices move within a minute; that is what the ± band shows. A cost is only *significant*
@@ -61,6 +68,9 @@ Command-line version: `python auditor.py <WALLET> --limit 50`
   necessarily the pool you traded in. That is intentional: it measures what you paid versus the market.
 - **Swap detection is balance-based.** Transactions that move more than two assets (multi-leg, LP adds) are skipped
   instead of guessed. Very small swaps (under $0.05) are ignored.
+- **Fair benchmark.** Other traders' swaps are limited to ¼× to 4× your typical size and to 3 per wallet, so price
+  impact is comparable and a few busy bots can't dominate. A token needs at least 5 priced benchmark swaps to be shown.
+  The benchmark covers the last few hundred trades of the token, so for old swaps it compares with today's market.
 - **Thin tokens.** If a token has no Coingecko pool or no candle within 5 minutes of the swap, the swap is shown as
   unpriced, never estimated.
 
